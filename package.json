@@ -1,0 +1,10 @@
+{
+  "name": "neon-strike-online",
+  "version": "1.0.0",
+  "description": "Neon Strike - FPS multiplayer online (Node.js + Socket.IO)",
+  "main": "server.js",
+  "scripts": { "start": "node server.js", "test": "node test/logic.test.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "socket.io": "^4.7.5" },
+  "optionalDependencies": { "pg": "^8.11.5" }
+}
