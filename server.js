@@ -1,85 +1,254 @@
 'use strict';
-// Servidor Neon Strike Online: serve o jogo (public/) e o multiplayer (Socket.IO) no mesmo endereço.
-const http = require('http'), fs = require('fs'), path = require('path');
-const { Server } = require('socket.io');
-const { Store } = require('./lib/store'), { Rooms } = require('./lib/rooms');
-const PORT = process.env.PORT || 3000, PUB = path.join(__dirname, 'public');
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.svg': 'image/svg+xml', '.json': 'application/json', '.ico': 'image/x-icon' };
+const path = require('path'), http = require('http');
+const express = require('express'), { Server } = require('socket.io');
+const store = require('./store'), { Match } = require('./match');
 
-const server = http.createServer((req, res) => {
-  let f = decodeURIComponent(req.url.split('?')[0]);
-  if (f === '/health') return res.end('ok');
-  if (f === '/') f = '/index.html';
-  const fp = path.join(PUB, path.normalize(f));
-  if (!fp.startsWith(PUB)) { res.statusCode = 403; return res.end(); }
-  fs.readFile(fp, (e, d) => { if (e) { res.statusCode = 404; return res.end('404'); } res.setHeader('Content-Type', MIME[path.extname(fp)] || 'application/octet-stream'); res.setHeader('Cache-Control', 'no-cache'); res.end(d); });
-});
-const io = new Server(server, { cors: { origin: process.env.CORS_ORIGIN || '*' }, maxHttpBufferSize: 1e5, pingInterval: 10000, pingTimeout: 15000 });
-const store = new Store({ file: path.join(process.env.DATA_DIR || path.join(__dirname, 'data'), 'db.json') });
-const online = new Map(); // uid -> Set(sockets)
-const emitUser = (uid, ev, d) => { const s = online.get(uid); if (s) s.forEach(k => k.emit(ev, d)); };
-const rooms = new Rooms(store, {
-  room: (r, ev, d, except) => r.players.forEach(p => { if (p.uid !== except) emitUser(p.uid, ev, d); }),
-  user: emitUser, presence: uid => pushFriendsOf(uid) });
+const PORT = process.env.PORT || 3000;
+const app = express(); app.disable('x-powered-by');
+app.get('/healthz', (q, s) => s.type('text').send('ok'));
+const fs = require('fs');
+const PUB = path.join(__dirname, 'public');
+if (fs.existsSync(path.join(PUB, 'index.html'))) app.use(express.static(PUB));
+else { const page = path.join(__dirname, 'index.html'); app.get(['/', '/index.html'], (q, s) => s.sendFile(page)); } // versão com arquivos soltos
+const srv = http.createServer(app);
+const origins = (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
+const io = new Server(srv, { cors: origins.length ? { origin: origins } : undefined, maxHttpBufferSize: 1e5, pingInterval: 10000, pingTimeout: 15000 });
 
-function fpay(u) {
-  return {
-    friends: u.friends.map(id => { const f = store.user(id); if (!f) return null; const st = online.has(id) ? rooms.status(id) : { st: 'off' }; return { id, name: f.name, lv: store.pub(f).lv, st: st.st, code: st.code || null }; }).filter(Boolean),
-    reqIn: u.reqIn.map(id => store.user(id)).filter(Boolean).map(x => store.pub(x)), reqOut: u.reqOut.map(id => store.user(id)).filter(Boolean).map(x => store.pub(x)) };
+/* ---------- estado em memória ---------- */
+const socks = new Map();     // uid -> socket ativo
+const rooms = new Map();     // code -> sala
+const userRoom = new Map();  // uid -> sala
+const awayT = new Map();     // uid -> timer de reconexão
+const MAX_PLAYERS = 8, MIN_START = 2, AWAY_MS = 30000, ALPHA = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const ctl = new Map(), authTry = new Map();
+
+const emit = (uid, ev, d) => { const s = socks.get(uid); if (s) s.emit(ev, d); };
+const clip = (t, n) => String(t == null ? '' : t).replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, n);
+const ipOf = s => String(s.handshake.headers['x-forwarded-for'] || s.handshake.address || '').split(',')[0].trim();
+function limited(s, key, n, ms) { // limite simples por socket
+  const now = Date.now(), k = s.id + key, r = ctl.get(k);
+  if (!r || now - r.t > ms) { ctl.set(k, { t: now, n: 1 }); return false; }
+  return ++r.n > n;
 }
-const pushF = uid => { if (online.has(uid)) emitUser(uid, 'friends', fpay(store.user(uid))); };
-function pushFriendsOf(uid) { const u = store.user(uid); if (!u) return; pushF(uid); u.friends.forEach(pushF); }
-const meOf = u => ({ id: u.id, name: u.name, profile: u.profile, stats: u.stats });
-const fails = new Map();
-const chk = ip => { const f = fails.get(ip); if (f && f.n >= 8 && Date.now() - f.t < 300000) throw new Error('Muitas tentativas. Aguarde 5 minutos.'); };
-const bad = ip => { const f = fails.get(ip) || { n: 0, t: 0 }; f.n++; f.t = Date.now(); fails.set(ip, f); };
+setInterval(() => { const now = Date.now(); for (const [k, v] of ctl) if (now - v.t > 60000) ctl.delete(k); for (const [k, v] of authTry) if (now - v.t > 60000) authTry.delete(k); }, 30000).unref();
+
+let onlineT = null;
+const pushOnline = () => { if (onlineT) return; onlineT = setTimeout(() => { onlineT = null; io.emit('online', { n: socks.size }); }, 800); };
+
+/* ---------- amigos ---------- */
+function friendsView(u) {
+  const row = id => { const f = store.byId(id), r = userRoom.get(id), on = socks.has(id);
+    return { id, name: f.name, lv: store.lvOf(f), st: !on ? 'off' : (r && r.st === 'match' ? 'match' : 'lobby'), code: on && r && r.players.size < MAX_PLAYERS ? r.code : undefined }; };
+  const nm = id => ({ id, name: store.byId(id).name });
+  return { friends: u.friends.map(row), reqIn: u.reqIn.map(nm), reqOut: u.reqOut.map(nm) };
+}
+const pushFriends = uid => { const u = store.byId(uid); if (u && socks.has(uid)) emit(uid, 'friends', friendsView(u)); };
+const notifyFriends = uid => { const u = store.byId(uid); if (u) u.friends.forEach(pushFriends); };
+
+/* ---------- salas ---------- */
+function roomView(r) {
+  return { code: r.code, name: r.name, mode: r.mode, priv: r.priv ? 1 : 0, max: MAX_PLAYERS, host: r.host, st: r.st,
+    players: [...r.players.values()].map(p => ({ id: p.id, n: p.n, lv: p.lv, ch: p.ch, t: p.t, away: p.away ? 1 : 0 })) };
+}
+const pushRoom = r => { const v = roomView(r); r.players.forEach(p => emit(p.id, 'room:state', v)); };
+const toRoom = (r, ev, d) => r.players.forEach(p => emit(p.id, ev, d));
+function newCode() { let c; do { c = Array.from({ length: 5 }, () => ALPHA[Math.floor(Math.random() * ALPHA.length)]).join(''); } while (rooms.has(c)); return c; }
+const teamCount = (r, t) => [...r.players.values()].filter(p => p.t === t).length;
+
+function mkRoom(u, mode, priv, auto) {
+  const r = { code: newCode(), name: 'Sala de ' + u.name, mode: mode === 'tdm' ? 'tdm' : 'dm', priv: !!priv, auto: !!auto, host: u.id, st: 'lobby', players: new Map(), match: null, autoT: null, tickAt: 0, noStartUntil: 0, endT: null };
+  rooms.set(r.code, r); return r;
+}
+function joinRoom(r, u) {
+  if (userRoom.get(u.id) === r) return { ok: true, room: roomView(r) };
+  if (r.players.size >= MAX_PLAYERS) return { ok: false, err: 'Sala cheia' };
+  if (r.match && r.match.state === 'over') return { ok: false, err: 'A partida está terminando, tente em instantes' };
+  leaveRoom(u.id, true);
+  const t = r.mode === 'tdm' ? (teamCount(r, 0) <= teamCount(r, 1) ? 0 : 1) : 0;
+  const p = { id: u.id, n: u.name, lv: store.lvOf(u), ch: u.profile.char | 0, t, away: false };
+  r.players.set(u.id, p); userRoom.set(u.id, r);
+  if (r.match) { r.match.addPlayer(p); emit(u.id, 'room:state', roomView(r)); emit(u.id, 'match:start', r.match.startPayload(u.id, roomView(r))); }
+  pushRoom(r); notifyFriends(u.id); pushFriends(u.id); autoCheck(r);
+  return { ok: true, room: roomView(r) };
+}
+function leaveRoom(uid, silent) {
+  const r = userRoom.get(uid); if (!r) return;
+  clearTimeout(awayT.get(uid)); awayT.delete(uid);
+  r.players.delete(uid); userRoom.delete(uid);
+  if (r.match) r.match.removePlayer(uid);
+  if (!r.players.size) { destroyRoom(r); }
+  else { if (r.host === uid) r.host = r.players.keys().next().value; pushRoom(r); autoCheck(r); }
+  if (!silent) { pushFriends(uid); }
+  notifyFriends(uid);
+}
+function destroyRoom(r) { clearTimeout(r.autoT); clearTimeout(r.endT); r.match = null; rooms.delete(r.code); }
+
+function autoCheck(r) { // salas rápidas iniciam sozinhas com 2+ jogadores
+  if (!r.auto || r.st !== 'lobby') return;
+  const n = [...r.players.values()].filter(p => !p.away).length;
+  if (n < MIN_START) { clearTimeout(r.autoT); r.autoT = null; return; }
+  if (r.autoT) return;
+  const wait = Math.max(6000, r.noStartUntil - Date.now());
+  toRoom(r, 'toast', { t: 'Partida inicia em ' + Math.round(wait / 1000) + 's' });
+  r.autoT = setTimeout(() => { r.autoT = null; if (rooms.has(r.code) && r.st === 'lobby') startMatch(r); }, wait);
+}
+function startMatch(r) {
+  const ps = [...r.players.values()].filter(p => !p.away);
+  if (ps.length < MIN_START) return { ok: false, err: 'Precisa de 2+ jogadores' };
+  if (r.mode === 'tdm' && (!teamCount(r, 0) || !teamCount(r, 1))) ps.forEach((p, i) => { p.t = i % 2; }); // equilibra equipes
+  clearTimeout(r.autoT); r.autoT = null; r.st = 'match';
+  const m = r.match = new Match(r.mode, {
+    send: (uid, ev, d, vol) => { const s = socks.get(uid); if (s) (vol ? s.volatile : s).emit(ev, d); },
+    all: (ev, d, vol, except) => r.players.forEach(p => { if (p.id !== except) { const s = socks.get(p.id); if (s) (vol ? s.volatile : s).emit(ev, d); } }),
+    end: res => endMatch(r, res)
+  });
+  ps.forEach(p => m.addPlayer(p));
+  r.tickAt = Date.now(); pushRoom(r);
+  const v = roomView(r); ps.forEach(p => emit(p.id, 'match:start', m.startPayload(p.id, v)));
+  ps.forEach(p => { pushFriends(p.id); notifyFriends(p.id); });
+  return { ok: true };
+}
+function endMatch(r, res) {
+  const rows = res.rows;
+  res.players.forEach(mp => {
+    const u = store.byId(mp.id); if (!u) return;
+    const win = res.win.includes(mp.id), rw = { co: 100 + mp.k * 20 + (win ? 250 : 0), xp: 40 + mp.k * 6 + (win ? 60 : 0), bx: 15 + mp.k * 2 + (win ? 30 : 0) };
+    if (res.valid) { emit(u.id, 'profile', store.addReward(u, rw, win)); emit(u.id, 'stats', store.addStats(u, mp.k, win)); }
+    else rw.co = rw.xp = rw.bx = 0;
+    emit(u.id, 'match:end', { you: { win, rw }, win: res.win, sc: res.sc, rows, valid: res.valid });
+  });
+  r.endT = setTimeout(() => { // volta para o saguão
+    if (!rooms.has(r.code)) return;
+    r.st = 'lobby'; r.match = null; r.noStartUntil = Date.now() + 8000;
+    for (const p of [...r.players.values()]) if (p.away) leaveRoom(p.id, true);
+    if (rooms.has(r.code)) { pushRoom(r); r.players.forEach(p => pushFriends(p.id)); autoCheck(r); }
+  }, 12000);
+}
+setInterval(() => { // relógio das partidas
+  const now = Date.now();
+  for (const r of rooms.values()) if (r.match) { const dt = Math.min(.25, (now - r.tickAt) / 1000); r.tickAt = now; r.match.tick(dt); }
+}, 50);
+
+/* ---------- conexões ---------- */
+function attach(s, u, cb, res) {
+  const old = socks.get(u.id);
+  if (old && old !== s) { old.emit('toast', { t: 'Sua conta entrou em outro lugar' }); old.data.uid = null; old.disconnect(true); }
+  s.data.uid = u.id; socks.set(u.id, s);
+  clearTimeout(awayT.get(u.id)); awayT.delete(u.id);
+  cb(Object.assign({ ok: true, me: store.me(u) }, res));
+  pushOnline(); pushFriends(u.id); notifyFriends(u.id);
+  const r = userRoom.get(u.id);
+  if (r) { // reconectou durante uma sala/partida
+    const p = r.players.get(u.id); if (p) { p.away = false; p.ch = u.profile.char | 0; }
+    if (r.match) r.match.setAway(u.id, false);
+    pushRoom(r);
+    if (r.match && r.match.state !== 'over' && r.match.players.has(u.id)) emit(u.id, 'match:start', r.match.startPayload(u.id, roomView(r)));
+  }
+}
+const needLogin = s => s.data.uid ? store.byId(s.data.uid) : null;
 
 io.on('connection', s => {
-  let n = 0; const rl = setInterval(() => { n = 0; }, 1000);
-  const ip = String(s.handshake.headers['x-forwarded-for'] || s.handshake.address || '').split(',')[0].trim();
-  const on = (ev, fn, auth = true) => s.on(ev, async (d, ack) => {
-    if (++n > 200) { s.disconnect(true); return; }
-    ack = typeof ack === 'function' ? ack : () => {};
-    try { let u = null; if (auth) { u = store.user(s.data.uid); if (!u) throw new Error('Faça login'); } ack({ ok: true, ...(await fn(u, d && typeof d === 'object' ? d : {}) || {}) }); }
-    catch (e) { ack({ ok: false, err: e.message || 'Erro' }); }
+  s.data.uid = null; s.emit('online', { n: socks.size });
+  /* Registra um handler com ack, validação de login e limite de taxa */
+  const on = (ev, auth, fn) => s.on(ev, async (d, cb) => {
+    if (typeof d === 'function') { cb = d; d = {}; }
+    if (typeof cb !== 'function') cb = () => {};
+    try {
+      if (limited(s, ev, 20, 5000)) return cb({ ok: false, err: 'Devagar! Muitas ações seguidas' });
+      let u = null;
+      if (auth) { u = needLogin(s); if (!u) return cb({ ok: false, err: 'Entre na sua conta' }); }
+      const r = await fn(u, d && typeof d === 'object' ? d : {}, cb);
+      if (r) cb(r);
+    } catch (e) { console.error('[' + ev + ']', e); cb({ ok: false, err: 'Erro interno do servidor' }); }
   });
-  const begin = (u, fresh) => {
-    s.data.uid = u.id; if (!online.has(u.id)) online.set(u.id, new Set()); online.get(u.id).add(s);
-    setTimeout(() => { if (rooms.get(u.id)) rooms.away(u.id, false); pushFriendsOf(u.id); s.emit('online', { n: online.size }); }, 80);
-    return { me: meOf(u), ...(fresh ? { token: store.issue(u) } : {}) };
+
+  const authIn = fn => async (u, d, cb) => {
+    const ip = ipOf(s), a = authTry.get(ip) || { t: Date.now(), n: 0 };
+    if (Date.now() - a.t > 60000) { a.t = Date.now(); a.n = 0; }
+    if (a.n >= 12) return { ok: false, err: 'Muitas tentativas. Aguarde um minuto' };
+    a.n++; authTry.set(ip, a);
+    const r = await fn(d); if (!r.ok) return r;
+    attach(s, r.user, cb, { token: store.newToken(r.user.id) });
   };
-  on('auth:register', async (_, d) => { chk(ip); try { return begin(await store.register(d.name, d.pass), true); } catch (e) { bad(ip); throw e; } }, false);
-  on('auth:login', async (_, d) => { chk(ip); try { const u = await store.login(d.name, d.pass); fails.delete(ip); return begin(u, true); } catch (e) { bad(ip); throw e; } }, false);
-  on('auth:resume', async (_, d) => { const u = store.byToken(d.token); if (!u) throw new Error('Sessão expirada'); return begin(u, false); }, false);
-  on('rank:top', () => ({ res: store.top(20) }));
-  on('profile:save', (u, d) => { store.saveProfile(u, d.p); });
-  on('friends:get', u => fpay(u));
-  on('friends:search', (u, d) => ({ res: store.search(d.q, u) }));
-  on('friends:add', (u, d) => { const b = store.fadd(u, d.id); emitUser(b.id, 'toast', { t: u.name + ' enviou um pedido de amizade' }); pushF(u.id); pushF(b.id); });
-  on('friends:accept', (u, d) => { const b = store.faccept(u, d.id); emitUser(b.id, 'toast', { t: u.name + ' aceitou seu pedido' }); pushF(u.id); pushF(b.id); });
-  on('friends:decline', (u, d) => { const b = store.fdecline(u, d.id); pushF(u.id); if (b) pushF(b.id); });
-  on('friends:remove', (u, d) => { const b = store.fremove(u, d.id); pushF(u.id); if (b) pushF(b.id); });
-  const fr = (u, id) => { id = String(id); if (!u.friends.includes(id)) throw new Error('Esse jogador não é seu amigo'); return id; };
-  on('dm:get', (u, d) => ({ m: store.dmGet(u.id, fr(u, d.id)) }));
-  on('dm:send', (u, d) => { const id = fr(u, d.id), t = String(d.t || '').trim().slice(0, 200); if (!t) throw new Error('Mensagem vazia'); const m = store.dmAdd(u.id, id, t); emitUser(id, 'dm', { from: u.id, name: u.name, m }); return { m }; });
-  const rs = r => ({ room: rooms.state(r) });
-  on('room:create', (u, d) => { const r = rooms.create(u, d); rooms.pub(r); pushFriendsOf(u.id); return rs(r); });
-  on('room:join', (u, d) => rs(rooms.join(u, d.code)));
-  on('room:joinFriend', (u, d) => { const id = fr(u, d.id), r = rooms.get(id); if (!r) throw new Error('Seu amigo não está em uma sala'); return rs(rooms.join(u, r.code, { code: 1 })); });
-  on('room:quick', (u, d) => { const r = rooms.quick(u, d.mode); rooms.pub(r); pushFriendsOf(u.id); return rs(r); });
-  on('room:leave', u => { rooms.leave(u.id); });
-  on('room:list', () => ({ rooms: rooms.list() }));
-  on('room:team', (u, d) => { rooms.setTeam(u.id, d.t); });
-  on('room:start', u => { rooms.start(u.id); });
-  on('room:invite', (u, d) => { const id = String(d.id), r = rooms.invite(u, id); if (!online.has(id)) throw new Error('Seu amigo está offline'); emitUser(id, 'invite', { from: u.name, fid: u.id, code: r.code, mode: r.mode, name: r.name }); });
-  on('room:chat', (u, d) => { const r = rooms.get(u.id), t = String(d.t || '').trim().slice(0, 120); if (r && t) rooms.out.room(r, 'room:chat', { id: u.id, n: u.name, t }); });
-  on('in', (u, d) => { rooms.input(u.id, d, Date.now()); });
-  on('shot', (u, d) => { rooms.shot(u.id, d, Date.now()); });
+  on('auth:register', false, authIn(d => store.register(d.name, d.pass)));
+  on('auth:login', false, authIn(d => store.login(d.name, d.pass)));
+  on('auth:resume', false, async (u, d, cb) => {
+    const x = store.resume(d.token); if (!x) return { ok: false, err: 'Sessão expirada' };
+    attach(s, x, cb, {});
+  });
+  on('auth:logout', true, async (u, d) => { if (d.token) store.dropToken(d.token); leaveRoom(u.id); socks.delete(u.id); s.data.uid = null; pushOnline(); notifyFriends(u.id); return { ok: true }; });
+
+  s.on('profile:save', d => { const u = needLogin(s); if (u && d && !limited(s, 'ps', 6, 10000)) store.saveProfile(u, d.p); });
+  on('rank:top', false, async () => ({ ok: true, res: store.top(20) }));
+
+  /* amigos */
+  const fr = fn => async (u, d) => { const r = fn(u, Number(d.id)); if (r.ok) { pushFriends(u.id); if (r.b) pushFriends(r.b.id); } return { ok: r.ok, err: r.err }; };
+  on('friends:search', true, async (u, d) => ({ ok: true, res: store.search(u, d.q) }));
+  on('friends:add', true, fr(store.friendAdd)); on('friends:accept', true, fr(store.friendAccept));
+  on('friends:decline', true, fr(store.friendDecline)); on('friends:remove', true, fr(store.friendRemove));
+  on('dm:get', true, async (u, d) => { const id = Number(d.id); if (!u.friends.includes(id)) return { ok: false, err: 'Só entre amigos' }; return { ok: true, m: store.dmGet(u.id, id) }; });
+  on('dm:send', true, async (u, d) => {
+    const id = Number(d.id), t = clip(d.t, 200); if (!t) return { ok: false, err: 'Mensagem vazia' };
+    if (!u.friends.includes(id)) return { ok: false, err: 'Só entre amigos' };
+    const m = store.dmAdd(u.id, id, t); emit(id, 'dm', { from: u.id, name: u.name, m }); return { ok: true, m };
+  });
+
+  /* salas */
+  const modeOf = m => m === 'tdm' ? 'tdm' : 'dm';
+  on('room:quick', true, async (u, d) => {
+    const mode = modeOf(d.mode); let r = [...rooms.values()].find(x => x.auto && !x.priv && x.mode === mode && x.players.size < MAX_PLAYERS && (!x.match || x.match.state !== 'over') && !x.players.has(u.id));
+    if (!r) r = mkRoom(u, mode, false, true);
+    return joinRoom(r, u);
+  });
+  on('room:create', true, async (u, d) => { leaveRoom(u.id, true); return joinRoom(mkRoom(u, modeOf(d.mode), d.priv, false), u); });
+  on('room:join', true, async (u, d) => { const r = rooms.get(clip(d.code, 5).toUpperCase()); return r ? joinRoom(r, u) : { ok: false, err: 'Sala não encontrada' }; });
+  on('room:joinFriend', true, async (u, d) => {
+    const id = Number(d.id); if (!u.friends.includes(id)) return { ok: false, err: 'Esse jogador não é seu amigo' };
+    const r = userRoom.get(id); return r ? joinRoom(r, u) : { ok: false, err: 'Seu amigo não está em uma sala' };
+  });
+  on('room:list', true, async () => ({ ok: true, rooms: [...rooms.values()].filter(r => !r.priv && r.players.size < MAX_PLAYERS).sort((a, b) => b.players.size - a.players.size).slice(0, 30)
+    .map(r => ({ code: r.code, name: r.name, mode: r.mode, n: r.players.size, max: MAX_PLAYERS, state: r.st })) }));
+  on('room:invite', true, async (u, d) => {
+    const r = userRoom.get(u.id), id = Number(d.id); if (!r) return { ok: false, err: 'Você não está em uma sala' };
+    if (!u.friends.includes(id)) return { ok: false, err: 'Esse jogador não é seu amigo' };
+    if (!socks.has(id)) return { ok: false, err: 'Seu amigo está offline' };
+    emit(id, 'invite', { from: u.name, mode: r.mode, code: r.code }); return { ok: true };
+  });
+  on('room:team', true, async (u, d) => {
+    const r = userRoom.get(u.id); if (!r || r.st !== 'lobby' || r.mode !== 'tdm') return { ok: false, err: 'Indisponível agora' };
+    const t = d.t == 1 ? 1 : 0, p = r.players.get(u.id);
+    if (p.t !== t && teamCount(r, t) >= MAX_PLAYERS / 2) return { ok: false, err: 'Equipe cheia' };
+    p.t = t; pushRoom(r); return { ok: true };
+  });
+  on('room:start', true, async (u) => {
+    const r = userRoom.get(u.id); if (!r) return { ok: false, err: 'Você não está em uma sala' };
+    if (r.host !== u.id) return { ok: false, err: 'Só o líder inicia a partida' };
+    if (r.st !== 'lobby') return { ok: false, err: 'A partida já começou' };
+    return startMatch(r);
+  });
+  on('room:leave', true, async (u) => { leaveRoom(u.id); return { ok: true }; });
+  on('room:chat', true, async (u, d) => {
+    const r = userRoom.get(u.id), t = clip(d.t, 120); if (!r || !t) return { ok: false, err: 'Mensagem vazia' };
+    if (limited(s, 'chat', 4, 4000)) return { ok: false, err: 'Mais devagar no chat' };
+    toRoom(r, 'room:chat', { id: u.id, n: u.name, t }); return { ok: true };
+  });
+
+  /* partida: posição e tiros (sem ack, alta frequência) */
+  s.on('in', d => { const r = s.data.uid && userRoom.get(s.data.uid); if (r && r.match && !limited(s, 'in', 60, 1000)) r.match.input(s.data.uid, d); });
+  s.on('shot', d => { const r = s.data.uid && userRoom.get(s.data.uid); if (r && r.match && !limited(s, 'shot', 40, 1000)) r.match.shot(s.data.uid, d); });
+
   s.on('disconnect', () => {
-    clearInterval(rl); const uid = s.data.uid; if (!uid) return; const set = online.get(uid); if (set) { set.delete(s); if (!set.size) { online.delete(uid); rooms.away(uid, true); pushFriendsOf(uid); } }
+    const uid = s.data.uid; if (!uid || socks.get(uid) !== s) return;
+    socks.delete(uid); pushOnline(); notifyFriends(uid);
+    const r = userRoom.get(uid); if (!r) return;
+    const p = r.players.get(uid); if (p) p.away = true;
+    if (r.match) r.match.setAway(uid, true);
+    pushRoom(r);
+    awayT.set(uid, setTimeout(() => { awayT.delete(uid); if (!socks.has(uid)) leaveRoom(uid, true); }, AWAY_MS));
   });
 });
-setInterval(() => rooms.tick(Date.now()), 50);
-setInterval(() => io.emit('online', { n: online.size }), 5000);
-const bye = () => store.flush().finally(() => process.exit(0)); process.on('SIGTERM', bye); process.on('SIGINT', bye);
-store.init().then(() => server.listen(PORT, () => console.log('Neon Strike Online na porta ' + PORT + (process.env.DATABASE_URL ? ' (PostgreSQL)' : ' (arquivo local)')))).catch(e => { console.error(e); process.exit(1); });
+
+srv.listen(PORT, () => console.log('NEON STRIKE online na porta ' + PORT));
+const bye = () => { store.flush(); process.exit(0); };
+process.on('SIGTERM', bye); process.on('SIGINT', bye);
+module.exports = { srv, io };
