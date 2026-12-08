@@ -1,10 +1,17 @@
 {
-  "name": "neon-strike-online",
+  "name": "neon-strike-server",
   "version": "1.0.0",
-  "description": "Neon Strike - FPS multiplayer online (Node.js + Socket.IO)",
+  "description": "Servidor multiplayer em tempo real do NEON STRIKE (Node.js + Socket.IO)",
   "main": "server.js",
-  "scripts": { "start": "node server.js", "test": "node test/logic.test.js" },
-  "engines": { "node": ">=18" },
-  "dependencies": { "socket.io": "^4.7.5" },
-  "optionalDependencies": { "pg": "^8.11.5" }
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "socket.io": "^4.7.5"
+  },
+  "license": "MIT"
 }
